@@ -1,0 +1,202 @@
+name: seal-build
+
+# Authored for the sealed build: upstream Apache CXF 3.0.12 ships no GitHub
+# Actions CI. Mirrors BUILDING.txt (`mvn` = compile + run all tests) on the JDK
+# the release jar was built with (Build-Jdk 1.8.0_112, Java 6 bytecode via the
+# poms' source/target), scoped to cxf-core plus the modules and system tests
+# covering the paths later CVE patches touch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suites"
+        required: false
+        default: ""
+
+env:
+  MAVEN_OPTS: "-Xmx2g"
+  # checkstyle/PMD are lint gates, not tests: skipped so they never gate a build.
+  MVN_FLAGS: "-B -e -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true -Dcheckstyle.skip=true -Dpmd.skip=true"
+  MODULES: "rt/databinding/aegis,rt/frontend/jaxrs,rt/rs/client,rt/rs/security/xml,rt/rs/security/oauth-parent/oauth2,rt/transports/http,rt/ws/rm,rt/ws/security,tools/common,tools/wsdlto/databinding/jaxb"
+  # Same set minus rt/ws/security, whose tests run under faketime (see below).
+  MODULES_NOW: "rt/databinding/aegis,rt/frontend/jaxrs,rt/rs/client,rt/rs/security/xml,rt/rs/security/oauth-parent/oauth2,rt/transports/http,rt/ws/rm,tools/common,tools/wsdlto/databinding/jaxb"
+  # Test keystores (alice/bob/cxfca.jks in rt/ws/security and systests/rs-security)
+  # are valid 2015-11-19 .. 2025-11-16, so those suites run under libfaketime at
+  # the release date (Bnd-LastModified 2016-12-09), with Maven offline once every
+  # dependency is resolved (a 2016 clock rejects today's TLS certificates).
+  FAKETIME_LIB: "/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1"
+  FAKETIME_AT: "@2016-12-09 00:00:00"
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (release jar Build-Jdk 1.8.0_112)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Install Maven 3.3.9
+        run: |
+          set -euo pipefail
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.3.9/binaries/apache-maven-3.3.9-bin.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.3.9/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test cxf-core
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          java -version
+          mvn -version
+          if [ -n "$TEST_FILTER" ]; then
+            mvn clean install -pl core $MVN_FLAGS -Dtest="$TEST_FILTER" -DfailIfNoTests=false
+          else
+            mvn clean install -pl core $MVN_FLAGS
+          fi
+
+      - name: Upload cxf-core jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: cxf-core
+          path: core/target/cxf-core-3.0.12.jar
+          if-no-files-found: error
+
+      - name: Surefire summary
+        if: always()
+        run: python3 .github/workflows/seal-surefire-summary.py core
+
+  modules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (release jar Build-Jdk 1.8.0_112)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Install Maven 3.3.9
+        run: |
+          set -euo pipefail
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.3.9/binaries/apache-maven-3.3.9-bin.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.3.9/bin" >> "$GITHUB_PATH"
+
+      - name: Install libfaketime
+        run: sudo apt-get update -q && sudo apt-get install -y -q faketime
+
+      - name: Install cxf-core, testutils and modules from source (cxf-core tests run in the core job)
+        run: |
+          set -euo pipefail
+          mvn clean install -pl "core,testutils,$MODULES" $MVN_FLAGS -DskipTests
+          # surefire resolves its JUnit provider only when tests run; fetch it now for the offline step
+          mvn -B dependency:get -Dartifact=org.apache.maven.surefire:surefire-junit4:2.17
+
+      - name: Test modules covering patched paths (against the cxf-core just built)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          # The release JDK (8u112) generated 1024-bit RSA keys by default; 8u151+
+          # uses 2048. oauth2 CryptoUtilsTest.testBearerTokenJSONCertificate relies
+          # on CryptoUtils' fixed 117/128-byte RSA blocks, which fit only 1024 bits.
+          JAVA_TOOL_OPTIONS: "-Djdk.security.defaultKeySize=RSA:1024"
+        run: |
+          set -euo pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            mvn install -fae -pl "$MODULES_NOW" $MVN_FLAGS -Dtest="$TEST_FILTER" -DfailIfNoTests=false
+          else
+            mvn install -fae -pl "$MODULES_NOW" $MVN_FLAGS
+          fi
+
+      - name: Test rt/ws/security at the release date (test certificates expired 2025-11-16)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          JAVA_TOOL_OPTIONS: "-Djdk.security.defaultKeySize=RSA:1024"
+        run: |
+          set -euo pipefail
+          FT="env LD_PRELOAD=$FAKETIME_LIB DONT_FAKE_MONOTONIC=1"
+          if [ -n "$TEST_FILTER" ]; then
+            $FT FAKETIME="$FAKETIME_AT" mvn -o install -pl rt/ws/security $MVN_FLAGS -Dtest="$TEST_FILTER" -DfailIfNoTests=false
+          else
+            $FT FAKETIME="$FAKETIME_AT" mvn -o install -pl rt/ws/security $MVN_FLAGS
+          fi
+
+      - name: Surefire summary
+        if: always()
+        run: python3 .github/workflows/seal-surefire-summary.py rt tools
+
+  systests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (release jar Build-Jdk 1.8.0_112)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Install Maven 3.3.9
+        run: |
+          set -euo pipefail
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.3.9/binaries/apache-maven-3.3.9-bin.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.3.9/bin" >> "$GITHUB_PATH"
+
+      - name: Install cxf-core, testutils and patched-path modules from source (their tests run in the other jobs)
+        run: |
+          set -euo pipefail
+          mvn clean install -pl "core,testutils,$MODULES" $MVN_FLAGS -DskipTests
+          # resolve systests/rs-security deps + surefire provider now; its tests run offline under faketime
+          mvn test-compile -pl systests/rs-security $MVN_FLAGS
+          mvn -B dependency:get -Dartifact=org.apache.maven.surefire:surefire-junit4:2.17
+
+      - name: Install libfaketime
+        run: sudo apt-get update -q && sudo apt-get install -y -q faketime
+
+      - name: System tests covering patched paths
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          JAVA_TOOL_OPTIONS: "-Djdk.security.defaultKeySize=RSA:1024"
+        run: |
+          set -euo pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            mvn test -fae -pl systests/databinding,systests/jaxrs,systests/jaxws,systests/uncategorized $MVN_FLAGS -Dtest="$TEST_FILTER" -DfailIfNoTests=false
+          else
+            # MTOM / attachment handling (core/attachment, aegis mtom)
+            mvn test -pl systests/databinding $MVN_FLAGS -Dtest=MTOMBase64Test -DfailIfNoTests=false
+            # JAX-RS multipart + Spring book service (jaxrs ext/provider/schemas paths)
+            mvn test -pl systests/jaxrs $MVN_FLAGS -Dtest=JAXRSClientServerSpringBookTest,JAXRSMultipartTest -DfailIfNoTests=false
+            # JAX-WS client/server (transports/http servlet, staxutils)
+            mvn test -pl systests/jaxws $MVN_FLAGS -Dtest=ClientServerTest -DfailIfNoTests=false
+            # MTOM attachment round-trip through AttachmentDeserializer
+            mvn test -pl systests/uncategorized $MVN_FLAGS -Dtest=MtomServerTest -DfailIfNoTests=false
+          fi
+
+      - name: XML signature/encryption system tests (rs/security/xml) at the release date (test certificates expired 2025-11-16)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          # The TLS test keystores (systests/http/resources/*.jks, 2007) carry 1024-bit
+          # MD5withRSA certificates that the current JDK 8u TLS stack rejects, so this
+          # suite runs on the release's own JDK, 1.8.0_112 (offline: no TLS to Central).
+          curl -fsSL https://cdn.azul.com/zulu/bin/zulu8.19.0.1-jdk8.0.112-linux_x64.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          export JAVA_HOME="$RUNNER_TEMP/zulu8.19.0.1-jdk8.0.112-linux_x64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          FT="env LD_PRELOAD=$FAKETIME_LIB DONT_FAKE_MONOTONIC=1"
+          $FT FAKETIME="$FAKETIME_AT" mvn -o test -pl systests/rs-security $MVN_FLAGS -Dtest="${TEST_FILTER:-JAXRSXmlSecTest}" -DfailIfNoTests=false
+
+      - name: Surefire summary
+        if: always()
+        run: python3 .github/workflows/seal-surefire-summary.py systests

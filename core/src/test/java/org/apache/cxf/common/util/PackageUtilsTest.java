@@ -99,4 +99,11 @@ public class PackageUtilsTest extends Assert {
                     org.apache.cxf.configuration.spring.JAXBBeanFactory.class));
         assertEquals("org.apache.cxf", packageName);
     }
+
+    @Test
+    public void testGetPackageNameByNameSpaceURI() throws Exception {
+        // a leading character that is not valid anywhere in an identifier must not survive
+        assertEquals("org.apache.cxf.__a.__b.__",
+                PackageUtils.getPackageNameByNameSpaceURI("http://cxf.apache.org/\"a/;b/{"));
+    }
 }

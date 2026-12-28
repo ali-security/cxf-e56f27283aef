@@ -71,6 +71,14 @@ public class AttachmentDeserializer {
     public static final int DEFAULT_MAX_HEADER_SIZE =
         getInteger("org.apache.cxf.attachment-max-header-size", 300);
 
+    /**
+     * The maximum length of a MIME boundary (excluding the leading "--"). RFC 2046 limits
+     * boundaries to 70 characters. The default is 70.
+     */
+    public static final String ATTACHMENT_MAX_BOUNDARY_LENGTH = "attachment-max-boundary-length";
+    public static final int DEFAULT_MAX_BOUNDARY_LENGTH =
+        getInteger("org.apache.cxf.attachment-max-boundary-length", 70);
+
     public static final int THRESHOLD = 1024 * 100; //100K (byte unit)
 
     private static final Pattern CONTENT_TYPE_BOUNDARY_PATTERN = Pattern.compile("boundary=\"?([^\";]*)");
@@ -105,6 +113,8 @@ public class AttachmentDeserializer {
 
     private int maxHeaderLength = DEFAULT_MAX_HEADER_SIZE;
 
+    private int maxBoundaryLength = DEFAULT_MAX_BOUNDARY_LENGTH;
+
     public AttachmentDeserializer(Message message) {
         this(message, Collections.singletonList("multipart/related"));
     }
@@ -118,6 +128,9 @@ public class AttachmentDeserializer {
         // Get the maximum header length
         maxHeaderLength = getContextualInteger(message, ATTACHMENT_MAX_HEADER_SIZE,
                                                DEFAULT_MAX_HEADER_SIZE);
+        // Get the maximum boundary length
+        maxBoundaryLength = getContextualInteger(message, ATTACHMENT_MAX_BOUNDARY_LENGTH,
+                                                 DEFAULT_MAX_BOUNDARY_LENGTH);
     }
     
     public void initializeAttachments() throws IOException {
@@ -158,6 +171,7 @@ public class AttachmentDeserializer {
                 throw new IOException("Couldn't determine the boundary from the message!");
             }
             boundary = boundaryString.getBytes("utf-8");
+            AttachmentDeserializerUtil.checkBoundaryLength(boundary, maxBoundaryLength);
 
             stream = new PushbackInputStream(message.getContent(InputStream.class),
                                              pbAmount);

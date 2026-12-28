@@ -26,6 +26,10 @@ import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
 public final class CompressionUtils {
+    // Guards against decompression-bomb style inputs that expand to an unbounded size on the heap
+    public static final long DEFAULT_MAX_INFLATED_SIZE =
+        getInteger("org.apache.cxf.compression-max-inflated-size", 10 * 1024 * 1024);
+
     private CompressionUtils() {
         
     }
@@ -35,11 +39,16 @@ public final class CompressionUtils {
     }
     public static InputStream inflate(byte[] deflatedToken, boolean nowrap) 
         throws DataFormatException {
+        return inflate(deflatedToken, nowrap, DEFAULT_MAX_INFLATED_SIZE);
+    }
+    public static InputStream inflate(byte[] deflatedToken, boolean nowrap, long maxInflatedSize)
+        throws DataFormatException {
         Inflater inflater = new Inflater(true);
         inflater.setInput(deflatedToken);
 
         byte[] buffer = new byte[deflatedToken.length];
         int inflateLen;
+        long totalInflated = 0;
         ByteArrayOutputStream inflatedToken = new ByteArrayOutputStream();
         while (!inflater.finished()) {
             inflateLen = inflater.inflate(buffer, 0, deflatedToken.length);
@@ -49,6 +58,12 @@ public final class CompressionUtils {
                 } else {
                     break;
                 }
+            }
+
+            totalInflated += inflateLen;
+            if (totalInflated > maxInflatedSize) {
+                throw new DataFormatException("Inflated data exceeds the maximum allowed size of "
+                    + maxInflatedSize + " bytes");
             }
             
             inflatedToken.write(buffer, 0, inflateLen);
@@ -78,5 +93,17 @@ public final class CompressionUtils {
         byte[] result = new byte[compressedDataLength];
         System.arraycopy(output, 0, result, 0, compressedDataLength);
         return result;
+    }
+
+    private static int getInteger(String name, int def) {
+        String value = SystemPropertyAction.getPropertyOrNull(name);
+        if (value != null) {
+            try {
+                return Integer.parseInt(value.trim());
+            } catch (NumberFormatException e) {
+                return def;
+            }
+        }
+        return def;
     }
 }
